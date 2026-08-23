@@ -1,0 +1,16 @@
+{
+  "name": "zoning-lookup-service",
+  "version": "1.0.0",
+  "description": "小型瀏覽器自動化服務：自動操作全國土地使用分區資料查詢系統(luz.nlma.gov.tw)，查詢指定地址的都市計畫使用分區資料",
+  "main": "server.js",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2",
+    "playwright": "^1.47.0"
+  }
+}
