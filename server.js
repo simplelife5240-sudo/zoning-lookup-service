@@ -188,14 +188,6 @@ async function lookupZoning(fullAddress) {
     if (zoomLinkCount === 0) {
       return { ok: false, error: 'address_not_found', message: '查無此門牌地址，請確認地址是否正確' };
     }
-    // 直接呼叫該元素的 onclick 處理函式(而不是 Playwright 的 .click())，
-    // 因為這個定位圖示在畫面上的實際可視狀態不穩定，用 onclick() 可以不受影響地觸發同樣的效果
-    // (它只是把地圖置中+插一根圖釘，不需要真實滑鼠事件)。
-    await page.evaluate(() => {
-      const el = document.querySelector('a[onclick*="ZoomToAddress"]');
-      if (el && typeof el.onclick === 'function') el.onclick();
-    });
-
     // 確保「查詢」工具處於啟用狀態(預設就是啟用，這裡保險再點一次確保沒被切換掉)
     await page.evaluate(() => {
       if (window.w2ui && window.w2ui.layout_main_toolbar) {
@@ -203,15 +195,32 @@ async function lookupZoning(fullAddress) {
       }
     });
 
-    // 同樣道理：ZoomToAddress 觸發地圖置中/插圖釘、以及底圖圖磚載入，在Render上可能比本機慢很多，
-    // 用輪詢等待「圖釘真的出現在 map.graphics」，而不是固定等 1200ms 就去讀(最多等10秒)。
+    // 直接呼叫該元素的 onclick 處理函式(而不是 Playwright 的 .click())，
+    // 因為這個定位圖示在畫面上的實際可視狀態不穩定，用 onclick() 可以不受影響地觸發同樣的效果
+    // (它只是把地圖置中+插一根圖釘，不需要真實滑鼠事件)。
+    // 實測發現在Render較慢的環境下，第一次呼叫偶爾會因為地圖底層(ArcGIS)物件還沒初始化完成
+    // 而丟出例外(例如 Cannot read properties of undefined (reading '_getInfo'))，
+    // 導致這次呼叫直接中斷、圖釘沒被加進去。所以這裡用 try/catch 包住並重試，
+    // 每次重試都重新查詢一次「MAP」連結(避免拿到過期的DOM參照)，多給地圖初始化的時間。
     let gfxCount = 0;
-    for (let i = 0; i < 20 && gfxCount === 0; i++) {
+    let lastClickError = null;
+    for (let attempt = 1; attempt <= 6 && gfxCount === 0; attempt++) {
+      const clickResult = await page.evaluate(() => {
+        const el = document.querySelector('a[onclick*="ZoomToAddress"]');
+        if (!el || typeof el.onclick !== 'function') return { clicked: false, error: 'no_element' };
+        try {
+          el.onclick();
+          return { clicked: true, error: null };
+        } catch (e) {
+          return { clicked: false, error: String((e && e.message) || e) };
+        }
+      });
+      lastClickError = clickResult.error;
       gfxCount = await page.evaluate(() => {
         const gfx = window.map && window.map.graphics && window.map.graphics.graphics;
         return gfx ? gfx.length : 0;
       });
-      if (gfxCount === 0) await page.waitForTimeout(500);
+      if (gfxCount === 0) await page.waitForTimeout(800);
     }
 
     // 算出剛剛定位的地圖圖釘(pin)實際顯示在畫面上的像素座標
@@ -228,6 +237,7 @@ async function lookupZoning(fullAddress) {
         ok: false,
         error: 'map_pin_not_found',
         message: '地圖定位失敗，請稍後再試',
+        debugLastClickError: lastClickError,
         debugPageErrors: pageErrors.slice(-5),
       };
     }
