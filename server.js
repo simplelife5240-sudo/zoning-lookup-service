@@ -109,32 +109,54 @@ async function lookupZoning(fullAddress) {
       return { ok: false, error: 'captcha', message: '查詢系統目前需要人機驗證，請稍後再試' };
     }
 
-    // 選擇縣市
-    try {
-      await page.selectOption('#COUNTY_0101', { label: county });
-    } catch (e) {
+    // 選擇縣市／鄉鎮市區／填入地址。
+    // 這裡刻意不用 page.selectOption()/page.fill()：即使已經呼叫過 loadmenu() 展開面板，
+    // 這幾個欄位在 Playwright 的可視性判定下仍常常被視為「不可視」(element is not visible)，
+    // 導致 fill()/selectOption() 的可視性檢查一直重試到逾時失敗。
+    // 改用 page.evaluate() 直接操作 DOM(設定 value + 觸發 change/input 事件)，
+    // 這正是先前互動測試已驗證可行、能繞開可視性檢查的做法，同時也省去可視性輪詢、速度快很多。
+    const countySet = await page.evaluate((label) => {
+      const sel = document.querySelector('#COUNTY_0101');
+      if (!sel) return 'no_element';
+      const opt = Array.from(sel.options).find((o) => o.text === label);
+      if (!opt) return 'no_option';
+      sel.value = opt.value;
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+      return 'ok';
+    }, county);
+    if (countySet !== 'ok') {
       return { ok: false, error: 'county_not_found', message: `查無縣市選項:${county}` };
     }
     await page.waitForTimeout(600);
 
-    // 鄉鎮市區選單是縣市選定後才動態產生的，要等選項真的出現才能選
-    try {
-      await page.waitForFunction(
-        (d) => {
-          const sel = document.querySelector('#TOWN_0101');
-          return !!sel && Array.from(sel.options).some((o) => o.text === d);
-        },
-        district,
-        { timeout: 10000 }
-      );
-      await page.selectOption('#TOWN_0101', { label: district });
-    } catch (e) {
+    // 鄉鎮市區選單是縣市選定後才動態產生的，用短輪詢等待選項真的出現後再設定
+    let townSet = 'no_option';
+    for (let i = 0; i < 20 && townSet !== 'ok'; i++) {
+      townSet = await page.evaluate((label) => {
+        const sel = document.querySelector('#TOWN_0101');
+        if (!sel) return 'no_element';
+        const opt = Array.from(sel.options).find((o) => o.text === label);
+        if (!opt) return 'no_option';
+        sel.value = opt.value;
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+        return 'ok';
+      }, district);
+      if (townSet !== 'ok') await page.waitForTimeout(300);
+    }
+    if (townSet !== 'ok') {
       return { ok: false, error: 'district_not_found', message: `查無鄉鎮市區選項:${district}` };
     }
     await page.waitForTimeout(400);
 
     // 填入門牌地址(不含縣市/鄉鎮市區)並觸發查詢
-    await page.fill('#AddressName0_0101', address);
+    await page.evaluate((addr) => {
+      const input = document.querySelector('#AddressName0_0101');
+      if (input) {
+        input.value = addr;
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+    }, address);
     await page.evaluate(() => window.GetaAddressList('0101'));
     await page.waitForTimeout(1500);
 
