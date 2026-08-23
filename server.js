@@ -93,6 +93,15 @@ async function lookupZoning(fullAddress) {
 
   try {
     await page.goto(TARGET_URL, { waitUntil: 'domcontentloaded', timeout: 30000 });
+
+    // 網站預設把左側「系統功能」查詢面板收合起來(寬度0，選單/輸入框都在畫面上但不可見)，
+    // 一定要先呼叫頁面自己的 loadmenu() 把面板展開，後面的下拉選單/輸入框才能真正操作、
+    // 且驗證後發現面板收合時最後「點地圖查詢」那步也不會正確觸發，所以這步不能省略。
+    await page.evaluate(() => {
+      if (typeof window.loadmenu === 'function') window.loadmenu();
+    });
+    await page.waitForTimeout(500);
+
     await page.waitForSelector('#COUNTY_0101', { timeout: 20000 });
 
     let bodyText = await page.innerText('body');
@@ -141,7 +150,13 @@ async function lookupZoning(fullAddress) {
     if (!zoomLink) {
       return { ok: false, error: 'address_not_found', message: '查無此門牌地址，請確認地址是否正確' };
     }
-    await zoomLink.click();
+    // 直接呼叫該元素的 onclick 處理函式(而不是 Playwright 的 .click())，
+    // 因為這個定位圖示在畫面上的實際可視狀態不穩定，用 onclick() 可以不受影響地觸發同樣的效果
+    // (它只是把地圖置中+插一根圖釘，不需要真實滑鼠事件)。
+    await page.evaluate(() => {
+      const el = document.querySelector('a[onclick*="ZoomToAddress"]');
+      if (el && typeof el.onclick === 'function') el.onclick();
+    });
     await page.waitForTimeout(1200);
 
     // 確保「查詢」工具處於啟用狀態(預設就是啟用，這裡保險再點一次確保沒被切換掉)
@@ -165,20 +180,21 @@ async function lookupZoning(fullAddress) {
       return { ok: false, error: 'map_pin_not_found', message: '地圖定位失敗，請稍後再試' };
     }
 
-    // 必須先掛好對查詢 API 回應的監聽，再進行點擊，避免時間差錯過回應
-    const identifyRespPromise = page
-      .waitForResponse(
-        (r) => r.url().includes('ws_identify.ashx') && r.request().method() === 'POST',
-        { timeout: 20000 }
-      )
-      .catch(() => null);
-
-    // 關鍵一步：用「真實滑鼠事件」點擊地圖上的圖釘位置。
-    // 一定要用 page.mouse.click(真實滑鼠事件)，不能用 JS 模擬點擊(element.click()/dispatchEvent)，
-    // 因為網站的查詢驗證碼(GTOKEN)只有真實瀏覽器互動才會核發、且僅能使用一次。
-    await page.mouse.click(screenPos.x, screenPos.y);
-
-    const identifyResp = await identifyRespPromise;
+    // 關鍵一步：用「真實滑鼠事件」點擊地圖上的圖釘位置，網站才會核發查詢用的一次性驗證碼(GTOKEN)。
+    // 一定要用 page.mouse.click(真實滑鼠事件)，不能用 JS 模擬點擊(element.click()/dispatchEvent)。
+    // 實測發現點擊後查詢有時不會立刻觸發(原因不明，可能跟畫面剛切換/重繪的時序有關)，
+    // 所以這裡設計成最多重試 3 次，每次都重新掛監聽再點擊，大幅提高成功率。
+    let identifyResp = null;
+    for (let attempt = 1; attempt <= 3 && !identifyResp; attempt++) {
+      const identifyRespPromise = page
+        .waitForResponse(
+          (r) => r.url().includes('ws_identify.ashx') && r.request().method() === 'POST',
+          { timeout: 8000 }
+        )
+        .catch(() => null);
+      await page.mouse.click(screenPos.x, screenPos.y);
+      identifyResp = await identifyRespPromise;
+    }
 
     bodyText = await page.innerText('body');
     if (looksLikeCaptcha(bodyText)) {
