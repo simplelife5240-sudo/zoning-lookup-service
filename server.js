@@ -35,6 +35,35 @@ function normalizeCounty(s) {
   return s.replace(/台/g, '臺');
 }
 
+// 全形數字轉半形，因為158網站回傳的門牌資料(HOUSE_NO等)一律用全形數字(例如"２９７")，
+// 但使用者輸入地址時打的是半形數字，比對前都要先正規化成同一種寬度。
+function toHalfWidthDigits(s) {
+  return String(s).replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0));
+}
+
+// 把地址拆成「鄉鎮市區」「路段」「巷弄」「門牌號」四段，專門給158(臺中市自己的GIS系統)用。
+// 158目前只服務臺中市，所以縣市固定要求是「臺中市」，不是的話直接回錯誤。
+function parseAddress158(fullAddress) {
+  const s = normalizeCounty(fullAddress.trim());
+  if (!s.startsWith('臺中市')) return null;
+  const rest0 = s.slice('臺中市'.length);
+  const districtMatch = rest0.match(/^(.{1,3}[區鄉鎮市])/);
+  if (!districtMatch) return null;
+  const district = districtMatch[1];
+  const rest1 = rest0.slice(district.length);
+  const roadMatch = rest1.match(/^(.+?(?:路|街|道))([一二三四五六七八九十]*段)?/);
+  if (!roadMatch) return null;
+  const road = roadMatch[1] + (roadMatch[2] || '');
+  const rest2 = rest1.slice(roadMatch[0].length);
+  const laneMatch = rest2.match(/^(\d+(?:之\d+)?巷(?:\d+(?:之\d+)?弄)?)/);
+  const lane = laneMatch ? laneMatch[1] : '';
+  const rest3 = laneMatch ? rest2.slice(laneMatch[0].length) : rest2;
+  const houseMatch = rest3.match(/^(\d+(?:之\d+)?)號/);
+  if (!houseMatch) return null;
+  const houseNo = houseMatch[1];
+  return { district, road, lane, houseNo };
+}
+
 // 把完整地址切成「縣市」「鄉鎮市區」「其餘門牌」三段，
 // 因為網站是用兩個下拉選單(縣市、鄉鎮市區) + 一個門牌輸入框，分開輸入的。
 function parseAddress(fullAddress) {
@@ -51,17 +80,18 @@ function parseAddress(fullAddress) {
   return { county, district, address };
 }
 
-// 瀏覽器只啟動一次、常駐重複使用(每次查詢只開新的分頁 context，用完即關)，
-// 這樣可以大幅縮短「非冷啟動」情況下的查詢時間。
-let browserPromise = null;
-function getBrowser() {
-  if (!browserPromise) {
-    browserPromise = chromium.launch({
-      headless: true,
-      args: ['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu'],
-    });
-  }
-  return browserPromise;
+// 每次查詢都啟動一個全新的瀏覽器、查完就整個關掉(而不是常駐重複使用)。
+// 原本為了縮短查詢時間，讓瀏覽器常駐重複使用、每次查詢只開新分頁，
+// 但實測發現 Render 免費方案記憶體只有 512MB，Chromium 常駐一段時間、
+// 處理過幾次查詢(尤其是地圖圖磚+ArcGIS這種較吃記憶體的網站)後會被系統直接砍掉
+// (整個服務回傳 Render 自己的「502 Bad Gateway」錯誤頁，不是我們程式回的錯誤，
+// 且服務會自動重啟)。改成每次查詢都用全新瀏覽器，查完立刻關閉釋放記憶體，
+// 雖然每次會多花1-2秒啟動瀏覽器，但换來穩定，不會累積記憶體用量到被砍掉。
+function launchBrowser() {
+  return chromium.launch({
+    headless: true,
+    args: ['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu'],
+  });
 }
 
 // 簡單佇列：同一時間只處理一筆查詢，不同時開多個分頁查詢，
@@ -87,8 +117,8 @@ async function lookupZoning(fullAddress) {
   }
   const { county, district, address } = parsed;
 
-  const browser = await getBrowser();
-  const context = await browser.newContext({ viewport: { width: 1280, height: 1440 } });
+  const browser = await launchBrowser();
+  const context = await browser.newContext({ viewport: { width: 1024, height: 900 } });
   const page = await context.newPage();
 
   // 收集瀏覽器端的 console 錯誤/例外，萬一「地圖定位失敗」再發生，
@@ -321,6 +351,213 @@ async function lookupZoning(fullAddress) {
   } finally {
     await page.close().catch(() => {});
     await context.close().catch(() => {});
+    await browser.close().catch(() => {});
+  }
+}
+
+// 臺中市「158空間資訊網」(lohas.taichung.gov.tw/webgis) 截圖查詢。
+//
+// 跟上面 luz.nlma 的查詢不同，這支不是要抓「使用分區」文字資料，而是要產生一張
+// 「都市計畫分區」圖層(色塊+文字標示，例如"第二種住宅區 建蔽率60 容積率220")疊在
+// 地圖上的截圖，讓使用者可以直接下載、分享到LINE。158目前只提供臺中市的資料。
+//
+// 整體流程：
+//   1. 用158自己公開、不需要任何驗證的門牌查詢API(AddressNoLevs)，把地址轉成座標。
+//      (這支API是從瀏覽器實際操作「綜合定位→戶政‧地政門牌」下拉選單時，觀察到的
+//      背後真正呼叫的API，不需要透過操作下拉選單也能直接查到)
+//   2. 直接呼叫158網站本身用來把地圖移動到該座標的底層函式(不是透過點選單+按「定位」
+//      按鈕的方式)。原因：158網站的「定位」按鈕背後的 ADDRLocation() 函式，
+//      會拿「目前下拉選單上選到的門牌文字」去比對它自己另外用AJAX抓回來的內部陣列
+//      (AddrArray)以取得完整屬性資料，但我們是用程式直接操作，不是真人一步步選單，
+//      這個比對常常抓不到、丟出例外，導致地圖完全不會移動(截圖會截到空白地圖)。
+//      已經從網站原始碼(AddressQuery.js)分析出它背後實際上做的事，所以改成直接呼叫
+//      同樣會用到的底層函式(TWDtoLonLat座標轉換、MView.goTo移動地圖)，用我們自己
+//      查到的完整門牌資料組出結果，繞開那段容易出錯的比對邏輯。
+//   3. 開啟「都市計畫分區」圖層(色塊+文字標示會自動疊圖，不需要額外查詢)。
+//   4. 把會擋住畫面的浮動面板(操作歷程、圖層清單、圖例)隱藏起來，讓截圖乾淨好分享。
+//   5. 對地圖區域截圖。
+const TARGET_URL_158 = 'https://lohas.taichung.gov.tw/webgis/';
+
+async function screenshotZoning158(fullAddress) {
+  const parsed = parseAddress158(fullAddress);
+  if (!parsed) {
+    return {
+      ok: false,
+      error: 'address_parse_failed',
+      message:
+        '無法解析地址，158查詢目前僅支援臺中市地址，且需完整門牌(例:臺中市西屯區西屯路二段297號)',
+    };
+  }
+  const { district, road, lane, houseNo } = parsed;
+
+  const browser = await launchBrowser();
+  const context = await browser.newContext({ viewport: { width: 1400, height: 1000 } });
+  const page = await context.newPage();
+
+  try {
+    await page.goto(TARGET_URL_158, { waitUntil: 'domcontentloaded', timeout: 30000 });
+
+    // 網站進站時可能會跳出1~2個公告/免責聲明彈窗(layui彈窗元件)，逐一按「確定」關閉，
+    // 沒有彈窗就直接跳過(不是每次進站都一定會出現)。
+    for (let i = 0; i < 2; i++) {
+      await page.waitForTimeout(700);
+      const dismissed = await page.evaluate(() => {
+        const btn = document.querySelector('.layui-layer-btn0');
+        if (btn) {
+          btn.click();
+          return true;
+        }
+        return false;
+      });
+      if (!dismissed) break;
+      await page.waitForTimeout(400);
+    }
+
+    // 呼叫158自己公開、不需要驗證的門牌查詢API，把地址轉成座標+完整屬性資料。
+    // 直接在頁面內(同源)呼叫，不會有CORS問題。
+    const geo = await page.evaluate(
+      async ({ district, road, lane, houseNo }) => {
+        const url =
+          'https://lohas.taichung.gov.tw/webapicity/api/AddressNoLevs?TI=' +
+          encodeURIComponent(district) +
+          '&ST=' +
+          encodeURIComponent(road) +
+          '&MAL=' +
+          encodeURIComponent(lane) +
+          '&LI=';
+        let data;
+        try {
+          const r = await fetch(url);
+          if (!r.ok) return { ok: false, error: 'fetch_failed_' + r.status };
+          data = await r.json();
+        } catch (e) {
+          return { ok: false, error: 'fetch_error' };
+        }
+        function toHalf(s) {
+          return String(s).replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0));
+        }
+        const match = Array.isArray(data) ? data.find((d) => toHalf(d.HOUSE_NO) === houseNo) : null;
+        if (!match) return { ok: false, error: 'not_found' };
+        return { ok: true, attrs: match };
+      },
+      { district, road, lane, houseNo }
+    );
+
+    if (!geo || !geo.ok) {
+      return {
+        ok: false,
+        error: 'address_not_found',
+        message: '查無此門牌地址，請確認地址是否正確(158系統目前僅支援臺中市)',
+      };
+    }
+    const attrs = geo.attrs;
+
+    // 直接呼叫底層函式移動地圖並插入定位圖釘，繞開網站「定位」按鈕本身的比對bug(見上方說明)。
+    const locateResult = await page.evaluate((attrs) => {
+      return new Promise((resolve) => {
+        try {
+          require(
+            ['esri/geometry/Point', 'esri/geometry/SpatialReference', 'esri/layers/GraphicsLayer', 'esri/Graphic'],
+            function (Point, SpatialReference, GraphicsLayer, Graphic) {
+              try {
+                const x97 = window.TWDtoLonLat(attrs.TWD97_E, attrs.TWD97_N, 121)[0];
+                const y97 = window.TWDtoLonLat(attrs.TWD97_E, attrs.TWD97_N, 121)[1];
+                const point = new Point({ x: x97, y: y97, spatialReference: new SpatialReference(4326) });
+                const pointGraphic = new Graphic({
+                  attributes: attrs,
+                  geometry: point,
+                  symbol: window.GetSimpleMarkerSymbol('red', 'cross', 12, 'red', 2, 'solid'),
+                });
+                const pointsLayer = new GraphicsLayer();
+                pointsLayer.title = '門牌定位';
+                window.TempGroupLayerADD(pointsLayer);
+                window.MView
+                  .goTo({ target: point, scale: 1200 }, { duration: 1200 })
+                  .then(() => {
+                    pointsLayer.add(pointGraphic);
+                    resolve({ ok: true });
+                  })
+                  .catch((e) => resolve({ ok: false, error: 'goto_failed:' + String(e) }));
+              } catch (e) {
+                resolve({ ok: false, error: 'sync_error:' + String((e && e.message) || e) });
+              }
+            }
+          );
+        } catch (e) {
+          resolve({ ok: false, error: 'require_error:' + String((e && e.message) || e) });
+        }
+      });
+    }, attrs);
+
+    if (!locateResult || !locateResult.ok) {
+      return {
+        ok: false,
+        error: 'map_locate_failed',
+        message: '地圖定位失敗，請稍後再試',
+        debug: locateResult && locateResult.error,
+      };
+    }
+
+    // 等待底圖圖磚載入(goTo本身動畫1.2秒 + 圖磚下載時間，給充足緩衝)
+    await page.waitForTimeout(2200);
+
+    // 開啟「都市計畫分區」圖層。這個checkbox的DOM id每次讀取頁面都是隨機產生的
+    // (例如"1a02f47ce41-layer-17")，所以一律用勾選框旁邊的文字「都市計畫分區」去找，
+    // 而不是寫死id。圖層一開啟，色塊+文字標示會自動疊在地圖上，不需要額外點擊/查詢。
+    const layerToggled = await page.evaluate(() => {
+      const labels = Array.from(document.querySelectorAll('*')).filter(
+        (el) => (el.textContent || '').trim() === '都市計畫分區' && el.children.length === 0
+      );
+      for (const l of labels) {
+        let p = l;
+        for (let i = 0; i < 5 && p; i++) {
+          const cb = p.querySelector && p.querySelector('input[type="checkbox"]');
+          if (cb) {
+            if (!cb.checked) cb.click();
+            return true;
+          }
+          p = p.parentElement;
+        }
+      }
+      return false;
+    });
+
+    if (!layerToggled) {
+      return { ok: false, error: 'layer_toggle_failed', message: '無法開啟都市計畫分區圖層，請稍後再試' };
+    }
+
+    // 等待都市計畫分區圖磚載入完成(這層圖資通常比底圖慢一些)
+    await page.waitForTimeout(2800);
+
+    // 隱藏會擋住地圖畫面的浮動面板(操作歷程暫存、圖層清單、都市計畫分區圖例+2D/3D切換鈕)，
+    // 讓截圖畫面乾淨，方便使用者直接下載分享到LINE。這些都是穩定的id/class，不會隨頁面重載改變。
+    await page.evaluate(() => {
+      ['#MOPlistdiv', '#Mmainlayerlistdiv', '.esri-ui-top-left'].forEach((sel) => {
+        const el = document.querySelector(sel);
+        if (el) el.style.display = 'none';
+      });
+    });
+    await page.waitForTimeout(300);
+
+    const mapHandle = await page.$('#mapDiv');
+    const buf = await (mapHandle || page).screenshot({ type: 'jpeg', quality: 85 });
+    const mapImageBase64 = buf.toString('base64');
+
+    return {
+      ok: true,
+      found: true,
+      county: '臺中市',
+      district,
+      road,
+      lane,
+      houseNo,
+      rawAttrs: attrs,
+      mapImageBase64,
+    };
+  } finally {
+    await page.close().catch(() => {});
+    await context.close().catch(() => {});
+    await browser.close().catch(() => {});
   }
 }
 
@@ -340,6 +577,24 @@ app.post('/lookup', async (req, res) => {
     res.json(result);
   } catch (e) {
     console.error('lookup error:', e);
+    res.status(500).json({ ok: false, error: 'internal_error', message: String((e && e.message) || e) });
+  }
+});
+
+app.post('/lookup158', async (req, res) => {
+  if (!SHARED_SECRET || req.headers['x-shared-secret'] !== SHARED_SECRET) {
+    return res.status(401).json({ ok: false, error: 'unauthorized' });
+  }
+  const fullAddress = req.body && req.body.address;
+  if (!fullAddress || typeof fullAddress !== 'string') {
+    return res.status(400).json({ ok: false, error: 'missing_address', message: '缺少 address 參數' });
+  }
+
+  try {
+    const result = await enqueue(() => screenshotZoning158(fullAddress));
+    res.json(result);
+  } catch (e) {
+    console.error('lookup158 error:', e);
     res.status(500).json({ ok: false, error: 'internal_error', message: String((e && e.message) || e) });
   }
 });
