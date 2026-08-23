@@ -91,6 +91,14 @@ async function lookupZoning(fullAddress) {
   const context = await browser.newContext({ viewport: { width: 1280, height: 1440 } });
   const page = await context.newPage();
 
+  // 收集瀏覽器端的 console 錯誤/例外，萬一「地圖定位失敗」再發生，
+  // 可以從回傳訊息看出網站那邊的 JS 是否真的丟出例外，而不是只能猜測是不是等太短。
+  const pageErrors = [];
+  page.on('pageerror', (err) => pageErrors.push(String((err && err.message) || err)));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') pageErrors.push(msg.text());
+  });
+
   try {
     await page.goto(TARGET_URL, { waitUntil: 'domcontentloaded', timeout: 30000 });
 
@@ -158,7 +166,16 @@ async function lookupZoning(fullAddress) {
       }
     }, address);
     await page.evaluate(() => window.GetaAddressList('0101'));
-    await page.waitForTimeout(1500);
+
+    // Render 免費方案的 CPU 很有限，AJAX 查詢的實際耗時比本機測試慢很多，
+    // 用固定 1500ms 常常等不到結果就去找「MAP」圖示，改用輪詢等待結果真的出現(最多10秒)。
+    let zoomLinkCount = 0;
+    for (let i = 0; i < 20 && zoomLinkCount === 0; i++) {
+      zoomLinkCount = await page.evaluate(
+        () => document.querySelectorAll('a[onclick*="ZoomToAddress"]').length
+      );
+      if (zoomLinkCount === 0) await page.waitForTimeout(500);
+    }
 
     bodyText = await page.innerText('body');
     if (looksLikeCaptcha(bodyText)) {
@@ -168,8 +185,7 @@ async function lookupZoning(fullAddress) {
     // 找到查詢結果列上的「MAP」定位圖示。
     // 這裡刻意用 onclick 內含 ZoomToAddress 的 <a> 元素當選擇器(而不是文字或像素座標)，
     // 因為這個圖示本身沒有文字內容，且畫面座標會因裝置而不同，唯有這個屬性穩定可靠。
-    const zoomLink = await page.$('a[onclick*="ZoomToAddress"]');
-    if (!zoomLink) {
+    if (zoomLinkCount === 0) {
       return { ok: false, error: 'address_not_found', message: '查無此門牌地址，請確認地址是否正確' };
     }
     // 直接呼叫該元素的 onclick 處理函式(而不是 Playwright 的 .click())，
@@ -179,7 +195,6 @@ async function lookupZoning(fullAddress) {
       const el = document.querySelector('a[onclick*="ZoomToAddress"]');
       if (el && typeof el.onclick === 'function') el.onclick();
     });
-    await page.waitForTimeout(1200);
 
     // 確保「查詢」工具處於啟用狀態(預設就是啟用，這裡保險再點一次確保沒被切換掉)
     await page.evaluate(() => {
@@ -187,7 +202,17 @@ async function lookupZoning(fullAddress) {
         window.w2ui.layout_main_toolbar.click('itemrdo3');
       }
     });
-    await page.waitForTimeout(200);
+
+    // 同樣道理：ZoomToAddress 觸發地圖置中/插圖釘、以及底圖圖磚載入，在Render上可能比本機慢很多，
+    // 用輪詢等待「圖釘真的出現在 map.graphics」，而不是固定等 1200ms 就去讀(最多等10秒)。
+    let gfxCount = 0;
+    for (let i = 0; i < 20 && gfxCount === 0; i++) {
+      gfxCount = await page.evaluate(() => {
+        const gfx = window.map && window.map.graphics && window.map.graphics.graphics;
+        return gfx ? gfx.length : 0;
+      });
+      if (gfxCount === 0) await page.waitForTimeout(500);
+    }
 
     // 算出剛剛定位的地圖圖釘(pin)實際顯示在畫面上的像素座標
     const screenPos = await page.evaluate(() => {
@@ -199,7 +224,12 @@ async function lookupZoning(fullAddress) {
       return { x: rect.left + sp.x, y: rect.top + sp.y };
     });
     if (!screenPos) {
-      return { ok: false, error: 'map_pin_not_found', message: '地圖定位失敗，請稍後再試' };
+      return {
+        ok: false,
+        error: 'map_pin_not_found',
+        message: '地圖定位失敗，請稍後再試',
+        debugPageErrors: pageErrors.slice(-5),
+      };
     }
 
     // 關鍵一步：用「真實滑鼠事件」點擊地圖上的圖釘位置，網站才會核發查詢用的一次性驗證碼(GTOKEN)。
