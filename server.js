@@ -1007,16 +1007,21 @@ async function screenshotZoningGismap(fullAddress) {
     await page.waitForTimeout(1200);
 
     // 在搜尋結果列表中找完全符合門牌號(不含「之X」的那筆，例如查297號不要選到297之1號)的「定位」按鈕並點擊
-    // 注意：這個網站的搜尋結果文字門牌號一律用全形數字(例如"２９７號")，不是輸入框那種半形，
-    // 所以比對前要先把結果文字轉成半形數字，否則(跟這次實測發現的bug一樣)永遠比對不到。
+    // 這個網站的搜尋結果是<table>，每列<tr>裡第一個<td>是門牌地址文字、另一個<td>放「定位」按鈕。
+    // 踩過兩個雷：①門牌號用全形數字(例如"２９７號")，比對前要先轉成半形；②一開始直接拿整個<tr>的
+    // textContent去比對，結果整列文字其實是「西屯區...２９７號定位」(button自己的文字"定位"也算進去)，
+    // 導致永遠對不上"297號"結尾，改成只取第一個<td>(地址欄)的文字來比對就正常了。
     const locateClicked = await page.evaluate((houseNo) => {
       function toHalf(s) {
         return String(s).replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0));
       }
       const targetSuffix = houseNo + '號';
-      const rows = Array.from(document.querySelectorAll('*')).filter(
-        (e) => e.offsetParent !== null && toHalf((e.textContent || '').trim()).endsWith(targetSuffix) && e.children.length > 0
-      );
+      const rows = Array.from(document.querySelectorAll('tr')).filter((tr) => {
+        if (tr.offsetParent === null) return false;
+        const addrCell = tr.querySelector('td');
+        if (!addrCell) return false;
+        return toHalf((addrCell.textContent || '').trim()).endsWith(targetSuffix);
+      });
       for (const row of rows) {
         const btn = Array.from(row.querySelectorAll('button, a')).find((b) => (b.textContent || '').trim() === '定位');
         if (btn) {
