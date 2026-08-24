@@ -814,6 +814,253 @@ async function screenshotZoningMcgbm(fullAddress) {
   }
 }
 
+// 臺中市政府「空間地圖查詢系統」(gismap.taichung.gov.tw) 截圖查詢。
+//
+// 這是使用者自己找到的第四條路，跟158(lohas)、書圖平台(mcgbm)都是不同子網域，
+// 完全公開不需要登入(連guest帳號都不用)。左側選單「地圖定位→門牌定位」查地址，
+// 「圖層控制→土地發展→使用分區(以正式公告訊息為準)」開啟都市計畫使用分區圖層
+// (checkbox固定id="G67_USE_P")，圖層會疊上色塊+簡短分區代碼標籤(例如「住三之二」，
+// 點擊該色塊附近會浮出完整名稱如「第三之二種住宅區」)。已用Chrome實測整套流程成功。
+//
+// 跟158/mcgbm一樣，這個網站的下拉選單都是同一支共用元件(所有側邊欄功能的
+// 下拉選單同時存在於DOM中，只有目前開啟的面板那組是可見的)，且選項value可能是
+// 序列化壞掉的物件(例如路段選單option的value都是字面上的"[object Object]"字串，
+// 無法直接用value比對/設定)，實際運作邏輯是這個網站的前端程式監聽change事件時
+// 讀取的是selectedIndex(而不是value)去查內部陣列取得真正資料。所以這裡改用
+// 「設定selectedIndex＋dispatch change事件」的方式驅動選單，而不是設value。
+const TARGET_URL_GISMAP = 'https://gismap.taichung.gov.tw/address/index.html';
+
+async function screenshotZoningGismap(fullAddress) {
+  const parsed = parseAddress158(fullAddress); // 地址格式與158共用同一套解析邏輯(縣市固定臺中市)
+  if (!parsed) {
+    return {
+      ok: false,
+      error: 'address_parse_failed',
+      message:
+        '無法解析地址，目前僅支援臺中市地址，且需完整門牌(例:臺中市西屯區西屯路二段297號)',
+    };
+  }
+  const { district, road, lane, houseNo } = parsed;
+
+  const browser = await launchBrowser();
+  const context = await browser.newContext({ viewport: { width: 1400, height: 1000 } });
+  const page = await context.newPage();
+
+  try {
+    await page.goto(TARGET_URL_GISMAP, { waitUntil: 'domcontentloaded', timeout: 30000 });
+
+    // 進站公告彈窗，按「關閉」關掉(沒出現就跳過)
+    await page.waitForTimeout(1000);
+    await page
+      .evaluate(() => {
+        const btn = Array.from(document.querySelectorAll('button, a')).find(
+          (b) => (b.textContent || '').trim() === '關閉' && b.offsetParent !== null
+        );
+        if (btn) btn.click();
+      })
+      .catch(() => {});
+    await page.waitForTimeout(300);
+
+    // 側邊欄「地圖定位」→「門牌定位」
+    await page.evaluate(() => {
+      const item = Array.from(document.querySelectorAll('*')).find(
+        (e) => e.children.length === 0 && (e.textContent || '').trim() === '地圖定位'
+      );
+      if (item) item.click();
+    });
+    await page.waitForTimeout(400);
+    await page.evaluate(() => {
+      const item = Array.from(document.querySelectorAll('*')).find(
+        (e) => e.children.length === 0 && (e.textContent || '').trim() === '門牌定位'
+      );
+      if (item) item.click();
+    });
+    await page.waitForTimeout(500);
+
+    // 選行政區：目前可見的下拉選單中，符合「30個選項、第二個選項是縣市轄區名稱」特徵的那個
+    const districtResult = await page.evaluate((district) => {
+      const selects = Array.from(document.querySelectorAll('select')).filter((s) => s.offsetParent !== null);
+      const sel = selects.find((s) => s.options.length === 30 && s.options[1] && s.options[1].text.endsWith('區'));
+      if (!sel) return 'no_element';
+      const opt = Array.from(sel.options).find((o) => o.text === district);
+      if (!opt) return 'no_option';
+      sel.selectedIndex = opt.index;
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+      return 'ok';
+    }, district);
+    if (districtResult !== 'ok') {
+      return { ok: false, error: 'district_not_found', message: `查無行政區選項:${district}` };
+    }
+    await page.waitForTimeout(800);
+
+    // 選路段：目前可見選單中，選項數最多(通常數百筆)、格式為「行政區-路名」的那個
+    let roadResult = 'no_option';
+    const roadLabel = `${district}-${road}`;
+    for (let i = 0; i < 20 && roadResult !== 'ok'; i++) {
+      roadResult = await page.evaluate(
+        ({ roadLabel }) => {
+          const selects = Array.from(document.querySelectorAll('select')).filter((s) => s.offsetParent !== null);
+          const sel = selects.reduce((a, b) => (b.options.length > a.options.length ? b : a));
+          if (!sel || sel.options.length < 10) return 'no_element';
+          const opt = Array.from(sel.options).find((o) => o.text === roadLabel);
+          if (!opt) return 'no_option';
+          sel.selectedIndex = opt.index;
+          sel.dispatchEvent(new Event('change', { bubbles: true }));
+          return 'ok';
+        },
+        { roadLabel }
+      );
+      if (roadResult !== 'ok') await page.waitForTimeout(300);
+    }
+    if (roadResult !== 'ok') {
+      return { ok: false, error: 'road_not_found', message: `查無路段選項:${roadLabel}` };
+    }
+    await page.waitForTimeout(800);
+
+    // 若地址有巷弄，選巷(這個網站巷/弄是分開兩個選單，都跟在路段選單後面，且會先出現才是門牌輸入框)
+    if (lane) {
+      const laneMatch = lane.match(/^(\d+(?:之\d+)?巷)(\d+(?:之\d+)?弄)?$/);
+      const laneOnly = laneMatch ? laneMatch[1] : lane;
+      const alleyOnly = laneMatch ? laneMatch[2] : '';
+      let laneResult = 'no_option';
+      for (let i = 0; i < 20 && laneResult !== 'ok'; i++) {
+        laneResult = await page.evaluate((laneOnly) => {
+          function toHalf(s) {
+            return String(s).replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0));
+          }
+          const selects = Array.from(document.querySelectorAll('select')).filter((s) => s.offsetParent !== null);
+          // 巷選單：選項文字含「巷」、選項數介於2~200之間(路段選單本身選項數遠大於這個範圍)
+          const sel = selects.find(
+            (s) => s.options.length > 1 && s.options.length < 300 && Array.from(s.options).some((o) => o.text.includes('巷'))
+          );
+          if (!sel) return 'no_element';
+          const opt = Array.from(sel.options).find((o) => toHalf(o.text) === laneOnly);
+          if (!opt) return 'no_option';
+          sel.selectedIndex = opt.index;
+          sel.dispatchEvent(new Event('change', { bubbles: true }));
+          return 'ok';
+        }, laneOnly);
+        if (laneResult !== 'ok') await page.waitForTimeout(300);
+      }
+      if (laneResult !== 'ok') {
+        return { ok: false, error: 'lane_not_found', message: `查無巷選項:${laneOnly}` };
+      }
+      await page.waitForTimeout(600);
+
+      if (alleyOnly) {
+        let alleyResult = 'no_option';
+        for (let i = 0; i < 20 && alleyResult !== 'ok'; i++) {
+          alleyResult = await page.evaluate((alleyOnly) => {
+            function toHalf(s) {
+              return String(s).replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0));
+            }
+            const selects = Array.from(document.querySelectorAll('select')).filter((s) => s.offsetParent !== null);
+            const sel = selects.find(
+              (s) => s.options.length > 1 && s.options.length < 300 && Array.from(s.options).some((o) => o.text.includes('弄'))
+            );
+            if (!sel) return 'no_element';
+            const opt = Array.from(sel.options).find((o) => toHalf(o.text) === alleyOnly);
+            if (!opt) return 'no_option';
+            sel.selectedIndex = opt.index;
+            sel.dispatchEvent(new Event('change', { bubbles: true }));
+            return 'ok';
+          }, alleyOnly);
+          if (alleyResult !== 'ok') await page.waitForTimeout(300);
+        }
+        if (alleyResult !== 'ok') {
+          return { ok: false, error: 'alley_not_found', message: `查無弄選項:${alleyOnly}` };
+        }
+        await page.waitForTimeout(600);
+      }
+    }
+
+    // 填「號」輸入框(目前可見的文字輸入框中，不是路段關鍵字搜尋框的那個)
+    const houseInputResult = await page.evaluate((houseNo) => {
+      const inputs = Array.from(document.querySelectorAll('input[type=text], input:not([type])')).filter(
+        (i) => i.offsetParent !== null && i.placeholder !== '路段關鍵字'
+      );
+      const input = inputs[inputs.length - 1];
+      if (!input) return 'no_element';
+      input.value = houseNo;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+      return 'ok';
+    }, houseNo);
+    if (houseInputResult !== 'ok') {
+      return { ok: false, error: 'house_input_not_found', message: '找不到門牌號輸入框，請稍後再試' };
+    }
+
+    // 點「搜尋」按鈕
+    const searchClicked = await page.evaluate(() => {
+      const btn = Array.from(document.querySelectorAll('button, a')).find(
+        (b) => (b.textContent || '').trim() === '搜尋' && b.offsetParent !== null
+      );
+      if (btn) {
+        btn.click();
+        return true;
+      }
+      return false;
+    });
+    if (!searchClicked) {
+      return { ok: false, error: 'search_button_not_found', message: '找不到搜尋按鈕，請稍後再試' };
+    }
+    await page.waitForTimeout(1200);
+
+    // 在搜尋結果列表中找完全符合門牌號(不含「之X」的那筆，例如查297號不要選到297之1號)的「定位」按鈕並點擊
+    const locateClicked = await page.evaluate((houseNo) => {
+      const targetSuffix = houseNo + '號';
+      const rows = Array.from(document.querySelectorAll('*')).filter(
+        (e) => e.offsetParent !== null && (e.textContent || '').trim().endsWith(targetSuffix) && e.children.length > 0
+      );
+      for (const row of rows) {
+        const btn = Array.from(row.querySelectorAll('button, a')).find((b) => (b.textContent || '').trim() === '定位');
+        if (btn) {
+          btn.click();
+          return true;
+        }
+      }
+      return false;
+    }, houseNo);
+    if (!locateClicked) {
+      return { ok: false, error: 'address_not_found', message: '查無此門牌地址，請確認地址是否正確' };
+    }
+    await page.waitForTimeout(2000);
+
+    // 開啟「使用分區(以正式公告訊息為準)」都市計畫使用分區圖層(固定id=G67_USE_P)
+    const layerChecked = await page.evaluate(() => {
+      const cb = document.getElementById('G67_USE_P');
+      if (!cb) return false;
+      if (!cb.checked) cb.click();
+      return true;
+    });
+    if (!layerChecked) {
+      return { ok: false, error: 'layer_toggle_failed', message: '無法開啟使用分區圖層，請稍後再試' };
+    }
+
+    // 等待分區色塊圖磚載入完成
+    await page.waitForTimeout(2500);
+
+    const mapHandle = await page.$('#fraMap');
+    const buf = await (mapHandle || page).screenshot({ type: 'jpeg', quality: 85 });
+    const mapImageBase64 = buf.toString('base64');
+
+    return {
+      ok: true,
+      found: true,
+      county: '臺中市',
+      district,
+      road,
+      lane,
+      houseNo,
+      mapImageBase64,
+    };
+  } finally {
+    await page.close().catch(() => {});
+    await context.close().catch(() => {});
+    await browser.close().catch(() => {});
+  }
+}
+
 app.get('/health', (req, res) => res.json({ ok: true }));
 
 // 除錯用：純粹測試 Render 主機本身(不透過瀏覽器，只用 Node 內建 fetch)能不能連到158網站。
@@ -823,6 +1070,7 @@ app.get('/diag158', async (req, res) => {
     'https://lohas.taichung.gov.tw/webgis/',
     'https://luz.nlma.gov.tw/web/default.aspx',
     'https://mcgbm.taichung.gov.tw/tccgup/umap/Login/login.html',
+    'https://gismap.taichung.gov.tw/address/index.html',
   ];
   const results = {};
   for (const url of targets) {
@@ -887,6 +1135,24 @@ app.post('/lookupMcgbm', async (req, res) => {
     res.json(result);
   } catch (e) {
     console.error('lookupMcgbm error:', e);
+    res.status(500).json({ ok: false, error: 'internal_error', message: String((e && e.message) || e) });
+  }
+});
+
+app.post('/lookupGismap', async (req, res) => {
+  if (!SHARED_SECRET || req.headers['x-shared-secret'] !== SHARED_SECRET) {
+    return res.status(401).json({ ok: false, error: 'unauthorized' });
+  }
+  const fullAddress = req.body && req.body.address;
+  if (!fullAddress || typeof fullAddress !== 'string') {
+    return res.status(400).json({ ok: false, error: 'missing_address', message: '缺少 address 參數' });
+  }
+
+  try {
+    const result = await enqueue(() => screenshotZoningGismap(fullAddress));
+    res.json(result);
+  } catch (e) {
+    console.error('lookupGismap error:', e);
     res.status(500).json({ ok: false, error: 'internal_error', message: String((e && e.message) || e) });
   }
 });
