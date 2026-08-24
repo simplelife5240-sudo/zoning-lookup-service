@@ -847,7 +847,7 @@ async function screenshotZoningGismap(fullAddress) {
   const page = await context.newPage();
 
   try {
-    await page.goto(TARGET_URL_GISMAP, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await page.goto(TARGET_URL_GISMAP, { waitUntil: 'domcontentloaded', timeout: 60000 });
 
     // 進站公告彈窗，按「關閉」關掉(沒出現就跳過)
     await page.waitForTimeout(1000);
