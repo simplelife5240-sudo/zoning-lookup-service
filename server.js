@@ -1007,10 +1007,15 @@ async function screenshotZoningGismap(fullAddress) {
     await page.waitForTimeout(1200);
 
     // 在搜尋結果列表中找完全符合門牌號(不含「之X」的那筆，例如查297號不要選到297之1號)的「定位」按鈕並點擊
+    // 注意：這個網站的搜尋結果文字門牌號一律用全形數字(例如"２９７號")，不是輸入框那種半形，
+    // 所以比對前要先把結果文字轉成半形數字，否則(跟這次實測發現的bug一樣)永遠比對不到。
     const locateClicked = await page.evaluate((houseNo) => {
+      function toHalf(s) {
+        return String(s).replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0));
+      }
       const targetSuffix = houseNo + '號';
       const rows = Array.from(document.querySelectorAll('*')).filter(
-        (e) => e.offsetParent !== null && (e.textContent || '').trim().endsWith(targetSuffix) && e.children.length > 0
+        (e) => e.offsetParent !== null && toHalf((e.textContent || '').trim()).endsWith(targetSuffix) && e.children.length > 0
       );
       for (const row of rows) {
         const btn = Array.from(row.querySelectorAll('button, a')).find((b) => (b.textContent || '').trim() === '定位');
