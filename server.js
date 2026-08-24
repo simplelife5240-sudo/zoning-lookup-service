@@ -561,12 +561,269 @@ async function screenshotZoning158(fullAddress) {
   }
 }
 
+// 臺中市都發局「都市計畫書圖整合查詢平台」(mcgbm.taichung.gov.tw) 截圖查詢。
+//
+// 這是繼158之後找到的第三條路：臺中市都市發展局另一個獨立子網域(跟158的
+// lohas.taichung.gov.tw不同網域，且是Supabase Edge Function原本就已經連得到、
+// 用來查建照/使照的同一個網域)，用「訪客帳號guest/guest」就能登入使用，
+// 不需要個人申請。經瀏覽器實測(手動操作整個流程並確認結果正確)：
+// 這個平台的「都市計畫分區」圖層預設就會疊在地圖上(不需要另外開圖層)，
+// 且門牌定位下拉選單的「門牌號」選項本身的value就直接是地圖座標字串(例如
+// "213563,2674808")，不需要像158那樣另外呼叫API把地址轉座標，操作流程
+// 比158更單純、更不容易出錯(158那個ADDRLocation()比對bug這裡完全不會遇到)。
+//
+// 整體流程：
+//   1. 用guest/guest登入(一般的表單登入，不在iframe裡，直接fill+click即可)。
+//   2. 登入後的地圖頁面是「雙地圖比對」介面，實際地圖在一個叫leftIframe的
+//      iframe裡(右邊還有一個rightIframe，我們不需要管)。先跳出「請選擇地圖
+//      模式」彈窗，選2D(比3D省資源、載入快)。
+//   3. 關閉歡迎彈窗(如果有出現)。
+//   4. 切到「定位」頁籤、選「門牌定位」，依序選：行政區→路段(路名+段合併，
+//      例如"西屯路二段"是同一個下拉選項，不像158是分開的)→(若地址有巷弄，
+//      先選巷弄，選單會重新載入該巷弄底下的門牌)→門牌號，最後按「定位」，
+//      網站會自動把地圖移動並插入紅色十字定位圖釘。
+//   5. 隱藏底部會擋住地圖的查詢/分析浮動面板(id="main")，讓截圖畫面乾淨、
+//      方便使用者直接下載分享到LINE，接著對地圖區域(#viewDiv)截圖。
+//
+// 這個網站所有查詢面板的下拉選單/按鈕都在leftIframe裡面，Playwright要透過
+// page.frames()找到對應的frame物件，再用frame.evaluate()/frame.$()操作，
+// 不能直接用page.evaluate()(那樣只會操作到最外層的index.html，抓不到選單)。
+const TARGET_URL_MCGBM_LOGIN = 'https://mcgbm.taichung.gov.tw/tccgup/umap/Login/login.html';
+
+async function screenshotZoningMcgbm(fullAddress) {
+  const parsed = parseAddress158(fullAddress); // 地址格式與158共用同一套解析邏輯(縣市固定臺中市)
+  if (!parsed) {
+    return {
+      ok: false,
+      error: 'address_parse_failed',
+      message:
+        '無法解析地址，目前僅支援臺中市地址，且需完整門牌(例:臺中市西屯區西屯路二段297號)',
+    };
+  }
+  const { district, road, lane, houseNo } = parsed;
+
+  const browser = await launchBrowser();
+  const context = await browser.newContext({ viewport: { width: 1400, height: 1000 } });
+  const page = await context.newPage();
+
+  try {
+    await page.goto(TARGET_URL_MCGBM_LOGIN, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await page.fill('#user', 'guest');
+    await page.fill('#pass', 'guest');
+    await page.click('#loginBtn');
+    await page.waitForTimeout(2000);
+
+    // 登入後會導向雙地圖比對頁面，實際地圖操作介面在 leftIframe 裡，用輪詢等它出現。
+    let leftFrame = null;
+    for (let i = 0; i < 20 && !leftFrame; i++) {
+      leftFrame = page.frames().find((f) => {
+        try {
+          return f.url() && f.url().includes('dualmap1.html');
+        } catch (e) {
+          return false;
+        }
+      });
+      if (!leftFrame) await page.waitForTimeout(500);
+    }
+    if (!leftFrame) {
+      return { ok: false, error: 'login_failed', message: '登入失敗或頁面載入異常，請稍後再試' };
+    }
+    await leftFrame.waitForLoadState('domcontentloaded').catch(() => {});
+    await page.waitForTimeout(1000);
+
+    // 選擇地圖模式：2D(較快、較省資源)
+    let modeClicked = false;
+    for (let i = 0; i < 10 && !modeClicked; i++) {
+      modeClicked = await leftFrame
+        .evaluate(() => {
+          const el = Array.from(document.querySelectorAll('*')).find(
+            (e) => e.children.length === 0 && (e.textContent || '').trim() === '2D'
+          );
+          if (el) {
+            el.click();
+            return true;
+          }
+          return false;
+        })
+        .catch(() => false);
+      if (!modeClicked) await page.waitForTimeout(500);
+    }
+    await page.waitForTimeout(2500);
+
+    // 關閉歡迎彈窗(如果有)
+    await leftFrame
+      .evaluate(() => {
+        const el = Array.from(document.querySelectorAll('*')).find(
+          (e) => e.children.length === 0 && (e.textContent || '').trim() === '我知道了'
+        );
+        if (el) el.click();
+      })
+      .catch(() => {});
+    await page.waitForTimeout(500);
+
+    // 切到「定位」頁籤、選「門牌定位」
+    await leftFrame
+      .evaluate(() => {
+        const tab = Array.from(document.querySelectorAll('*')).find(
+          (e) => e.children.length === 0 && (e.textContent || '').trim() === '定位'
+        );
+        if (tab) tab.click();
+      })
+      .catch(() => {});
+    await page.waitForTimeout(300);
+    await leftFrame.evaluate(() => {
+      const label = Array.from(document.querySelectorAll('*')).find(
+        (e) => e.children.length === 0 && (e.textContent || '').trim() === '門牌定位'
+      );
+      if (label) label.click();
+    });
+    await page.waitForTimeout(300);
+
+    // 選行政區(下拉選單id="seltownR")
+    const districtResult = await leftFrame.evaluate((district) => {
+      const sel = document.getElementById('seltownR');
+      if (!sel) return 'no_element';
+      const opt = Array.from(sel.options).find((o) => o.text === district);
+      if (!opt) return 'no_option';
+      sel.value = opt.value;
+      const $ = window.$ || window.jQuery;
+      if ($) $(sel).trigger('change');
+      else sel.dispatchEvent(new Event('change', { bubbles: true }));
+      return 'ok';
+    }, district);
+    if (districtResult !== 'ok') {
+      return { ok: false, error: 'district_not_found', message: `查無行政區選項:${district}` };
+    }
+
+    // 等路段選單(id="selroadsect")載入完成，再選路段(路名+段合併成單一選項)
+    let roadResult = 'no_option';
+    for (let i = 0; i < 20 && roadResult !== 'ok'; i++) {
+      roadResult = await leftFrame.evaluate((road) => {
+        const sel = document.getElementById('selroadsect');
+        if (!sel) return 'no_element';
+        const opt = Array.from(sel.options).find((o) => o.text === road);
+        if (!opt) return 'no_option';
+        sel.value = opt.value;
+        const $ = window.$ || window.jQuery;
+        if ($) $(sel).trigger('change');
+        else sel.dispatchEvent(new Event('change', { bubbles: true }));
+        return 'ok';
+      }, road);
+      if (roadResult !== 'ok') await page.waitForTimeout(300);
+    }
+    if (roadResult !== 'ok') {
+      return { ok: false, error: 'road_not_found', message: `查無路段選項:${road}` };
+    }
+    await page.waitForTimeout(1000);
+
+    // 若地址有巷弄，先選巷弄(id="selroadsect2")，選單文字是全形數字，比對前要正規化成半形
+    if (lane) {
+      let laneResult = 'no_option';
+      for (let i = 0; i < 20 && laneResult !== 'ok'; i++) {
+        laneResult = await leftFrame.evaluate((lane) => {
+          function toHalf(s) {
+            return String(s).replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0));
+          }
+          const sel = document.getElementById('selroadsect2');
+          if (!sel) return 'no_element';
+          const opt = Array.from(sel.options).find((o) => toHalf(o.text) === lane);
+          if (!opt) return 'no_option';
+          sel.value = opt.value;
+          const $ = window.$ || window.jQuery;
+          if ($) $(sel).trigger('change');
+          else sel.dispatchEvent(new Event('change', { bubbles: true }));
+          return 'ok';
+        }, lane);
+        if (laneResult !== 'ok') await page.waitForTimeout(300);
+      }
+      if (laneResult !== 'ok') {
+        return { ok: false, error: 'lane_not_found', message: `查無巷弄選項:${lane}` };
+      }
+      await page.waitForTimeout(1000);
+    }
+
+    // 選門牌號(id="selroadsect3")。這個選單的option value本身就是地圖座標字串("X,Y")，
+    // 不需要再另外查座標，選好後點「定位」按鈕網站就會自己把地圖移過去。
+    let houseResult = 'no_option';
+    for (let i = 0; i < 20 && houseResult !== 'ok'; i++) {
+      houseResult = await leftFrame.evaluate((houseNo) => {
+        function toHalf(s) {
+          return String(s).replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0));
+        }
+        const sel = document.getElementById('selroadsect3');
+        if (!sel) return 'no_element';
+        const opt = Array.from(sel.options).find((o) => toHalf(o.text) === houseNo);
+        if (!opt) return 'no_option';
+        sel.value = opt.value;
+        const $ = window.$ || window.jQuery;
+        if ($) $(sel).trigger('change');
+        else sel.dispatchEvent(new Event('change', { bubbles: true }));
+        return 'ok';
+      }, houseNo);
+      if (houseResult !== 'ok') await page.waitForTimeout(300);
+    }
+    if (houseResult !== 'ok') {
+      return { ok: false, error: 'address_not_found', message: '查無此門牌地址，請確認地址是否正確' };
+    }
+
+    // 點擊面板上目前顯示中的「定位」按鈕。頁面同時存在4個文字是「定位」的按鈕
+    // (分屬地號定位/門牌定位/計畫區定位/坐標定位四個分頁)，只有目前這個分頁的是可見的，
+    // 用 offsetParent !== null 篩出真正可見、可點的那一個。
+    const clickedLocate = await leftFrame.evaluate(() => {
+      const btns = Array.from(document.querySelectorAll('button')).filter(
+        (b) => (b.textContent || '').trim() === '定位' && b.offsetParent !== null
+      );
+      if (!btns.length) return false;
+      btns[0].click();
+      return true;
+    });
+    if (!clickedLocate) {
+      return { ok: false, error: 'locate_button_not_found', message: '找不到定位按鈕，請稍後再試' };
+    }
+
+    // 等待地圖移動+都市計畫分區圖層(預設已開啟)渲染完成
+    await page.waitForTimeout(2800);
+
+    // 隱藏底部會擋住地圖的查詢/分析浮動面板(穩定的id="main")，讓截圖畫面乾淨
+    await leftFrame
+      .evaluate(() => {
+        const panel = document.getElementById('main');
+        if (panel) panel.style.display = 'none';
+      })
+      .catch(() => {});
+    await page.waitForTimeout(300);
+
+    const viewHandle = await leftFrame.$('#viewDiv');
+    const buf = await (viewHandle || page).screenshot({ type: 'jpeg', quality: 85 });
+    const mapImageBase64 = buf.toString('base64');
+
+    return {
+      ok: true,
+      found: true,
+      county: '臺中市',
+      district,
+      road,
+      lane,
+      houseNo,
+      mapImageBase64,
+    };
+  } finally {
+    await page.close().catch(() => {});
+    await context.close().catch(() => {});
+    await browser.close().catch(() => {});
+  }
+}
+
 app.get('/health', (req, res) => res.json({ ok: true }));
 
 // 除錯用：純粹測試 Render 主機本身(不透過瀏覽器，只用 Node 內建 fetch)能不能連到158網站。
 // 用來區分「Render連不到158網站(整台主機網路問題)」還是「只有Playwright瀏覽器連不到」。
 app.get('/diag158', async (req, res) => {
-  const targets = ['https://lohas.taichung.gov.tw/webgis/', 'https://luz.nlma.gov.tw/web/default.aspx'];
+  const targets = [
+    'https://lohas.taichung.gov.tw/webgis/',
+    'https://luz.nlma.gov.tw/web/default.aspx',
+    'https://mcgbm.taichung.gov.tw/tccgup/umap/Login/login.html',
+  ];
   const results = {};
   for (const url of targets) {
     const started = Date.now();
@@ -612,6 +869,24 @@ app.post('/lookup158', async (req, res) => {
     res.json(result);
   } catch (e) {
     console.error('lookup158 error:', e);
+    res.status(500).json({ ok: false, error: 'internal_error', message: String((e && e.message) || e) });
+  }
+});
+
+app.post('/lookupMcgbm', async (req, res) => {
+  if (!SHARED_SECRET || req.headers['x-shared-secret'] !== SHARED_SECRET) {
+    return res.status(401).json({ ok: false, error: 'unauthorized' });
+  }
+  const fullAddress = req.body && req.body.address;
+  if (!fullAddress || typeof fullAddress !== 'string') {
+    return res.status(400).json({ ok: false, error: 'missing_address', message: '缺少 address 參數' });
+  }
+
+  try {
+    const result = await enqueue(() => screenshotZoningMcgbm(fullAddress));
+    res.json(result);
+  } catch (e) {
+    console.error('lookupMcgbm error:', e);
     res.status(500).json({ ok: false, error: 'internal_error', message: String((e && e.message) || e) });
   }
 });
