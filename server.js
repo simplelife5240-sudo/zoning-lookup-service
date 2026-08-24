@@ -563,6 +563,23 @@ async function screenshotZoning158(fullAddress) {
 
 app.get('/health', (req, res) => res.json({ ok: true }));
 
+// 除錯用：純粹測試 Render 主機本身(不透過瀏覽器，只用 Node 內建 fetch)能不能連到158網站。
+// 用來區分「Render連不到158網站(整台主機網路問題)」還是「只有Playwright瀏覽器連不到」。
+app.get('/diag158', async (req, res) => {
+  const targets = ['https://lohas.taichung.gov.tw/webgis/', 'https://luz.nlma.gov.tw/web/default.aspx'];
+  const results = {};
+  for (const url of targets) {
+    const started = Date.now();
+    try {
+      const r = await fetch(url, { signal: AbortSignal.timeout(15000) });
+      results[url] = { ok: true, status: r.status, ms: Date.now() - started };
+    } catch (e) {
+      results[url] = { ok: false, error: String((e && e.message) || e), ms: Date.now() - started };
+    }
+  }
+  res.json(results);
+});
+
 app.post('/lookup', async (req, res) => {
   if (!SHARED_SECRET || req.headers['x-shared-secret'] !== SHARED_SECRET) {
     return res.status(401).json({ ok: false, error: 'unauthorized' });
