@@ -1050,6 +1050,18 @@ async function screenshotZoningGismap(fullAddress) {
     // 等待分區色塊圖磚載入完成
     await page.waitForTimeout(2500);
 
+    // 關閉「門牌定位」側邊搜尋面板，讓截圖乾淨一點(只有地圖本身，不要連同地址搜尋清單一起截進去)。
+    // 注意：#fraMap其實是整個頁面的主容器(包含側邊選單、頂部banner)，不是單純的地圖畫布，
+    // 所以真正決定畫面乾不乾淨的關鍵是「有沒有先關閉搜尋面板」，不是換截圖的目標元素。
+    // 關閉面板後地圖容器會重新調整寬度，圖磚需要一點時間重新載入，所以要多等一下再截圖。
+    await page.evaluate(() => {
+      const btn = Array.from(document.querySelectorAll('button, a')).find(
+        (b) => (b.textContent || '').trim() === '關閉' && b.offsetParent !== null
+      );
+      if (btn) btn.click();
+    });
+    await page.waitForTimeout(2500);
+
     const mapHandle = await page.$('#fraMap');
     const buf = await (mapHandle || page).screenshot({ type: 'jpeg', quality: 85 });
     const mapImageBase64 = buf.toString('base64');
